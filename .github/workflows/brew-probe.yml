@@ -1,0 +1,22 @@
+name: brew-probe
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: brew probe
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: zzc58966/ClarityChat-IPA
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Echo
+        run: echo brew-probe-ok
