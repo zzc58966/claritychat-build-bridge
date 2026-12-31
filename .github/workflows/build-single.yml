@@ -17,10 +17,10 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
 
-      - name: Select Xcode
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
+      - name: Show Xcode
+        run: |
+          xcodebuild -version
+          xcrun simctl list devices available | head -20
 
       - name: Install XcodeGen
         run: brew install xcodegen
