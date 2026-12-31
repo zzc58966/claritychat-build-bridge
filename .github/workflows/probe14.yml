@@ -1,0 +1,9 @@
+name: probe14
+on:
+  workflow_dispatch:
+jobs:
+  probe14:
+    runs-on: macos-14
+    timeout-minutes: 10
+    steps:
+      - run: echo public-actions-ok
