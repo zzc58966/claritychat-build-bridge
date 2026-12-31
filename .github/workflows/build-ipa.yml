@@ -1,0 +1,208 @@
+name: ClarityChat Build Bridge
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Bundle ID"
+        required: true
+        default: "com.zzc58966.claritychat"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.zzc58966.claritychat' }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: zzc58966/ClarityChat-IPA
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Run local logic tests
+        run: |
+          set -euo pipefail
+          mkdir -p build/tests
+          swiftc Tests/ReasoningFilterMain.swift ClarityChat/Services/ReasoningFilter.swift -o build/tests/reasoning_filter_tests
+          ./build/tests/reasoning_filter_tests
+
+      - name: Run API protocol tests
+        run: |
+          set -euo pipefail
+          mkdir -p build/tests
+          python3 Tests/mock_api_server.py --port 18080 --log build/tests/mock_requests.jsonl &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          sleep 1
+          swiftc Tests/APIClientMain.swift \
+            ClarityChat/Models/Models.swift \
+            ClarityChat/Services/APIClient.swift \
+            ClarityChat/Services/AppDirectories.swift \
+            ClarityChat/Services/GeneratedImageStore.swift \
+            ClarityChat/Services/ImageOutputParser.swift \
+            ClarityChat/Services/ReasoningFilter.swift \
+            ClarityChat/Services/SubagentDirectiveFilter.swift \
+            -o build/tests/api_client_tests
+          ./build/tests/api_client_tests http://127.0.0.1:18080
+          kill $SERVER_PID 2>/dev/null || true
+          wait $SERVER_PID 2>/dev/null || true
+
+      - name: Build unsigned IPA
+        run: |
+          set -euo pipefail
+          python3 scripts/build_ipa.py . \
+            --scheme ClarityChat \
+            --configuration Release \
+            --method unsigned \
+            --bundle-id "$BUNDLE_ID" \
+            --output build/ClarityChat.ipa
+
+      - name: Verify IPA
+        run: |
+          set -euo pipefail
+          rm -rf build/unzip && mkdir -p build/unzip
+          unzip -q build/ClarityChat.ipa -d build/unzip
+          APP="build/unzip/Payload/ClarityChat.app"
+          test -f "$APP/Info.plist"
+          test -x "$APP/ClarityChat"
+          test -f "$APP/PrivacyInfo.xcprivacy"
+          echo "--- Info.plist ---"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist"
+          echo "--- binary architectures ---"
+          lipo -info "$APP/ClarityChat"
+          echo "--- icon files ---"
+          ls -1 "$APP" | grep -E "AppIcon|Assets.car" || true
+          echo "--- sha256 ---"
+          shasum -a 256 build/ClarityChat.ipa | tee build/ClarityChat.ipa.sha256
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClarityChat-IPA
+          if-no-files-found: error
+          path: |
+            build/ClarityChat.ipa
+            build/ClarityChat.ipa.sha256
+
+  simulator:
+    name: Simulator smoke test
+    runs-on: macos-latest
+    timeout-minutes: 25
+    needs: build
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: zzc58966/ClarityChat-IPA
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build simulator app
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          SIM_UDID=$(python3 scripts/select_simulator.py)
+          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
+          xcodebuild \
+            -project ClarityChat.xcodeproj \
+            -scheme ClarityChat \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath build/sim \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Start local mock API server
+        run: |
+          set -euo pipefail
+          mkdir -p build/sim
+          python3 Tests/mock_api_server.py --port 18080 --log build/sim/mock_requests.jsonl > build/sim/mock.log 2>&1 &
+          echo $! > build/sim/mock.pid
+          sleep 1
+
+      - name: Run simulator smoke test
+        run: |
+          set -euo pipefail
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          APP="build/sim/Build/Products/Debug-iphonesimulator/ClarityChat.app"
+          test -d "$APP"
+          xcrun simctl install "$SIM_UDID" "$APP"
+          mkdir -p build/sim/screens
+          capture() {
+            name="$1"; shift
+            wait_seconds=5
+            if [ "${1:-}" = "--wait" ]; then
+              wait_seconds="$2"
+              shift 2
+            fi
+            xcrun simctl terminate "$SIM_UDID" com.zzc58966.claritychat >/dev/null 2>&1 || true
+            xcrun simctl launch "$SIM_UDID" com.zzc58966.claritychat "$@" >/dev/null
+            sleep "$wait_seconds"
+            xcrun simctl io "$SIM_UDID" screenshot "build/sim/screens/${name}.png" >/dev/null
+            echo "captured ${name}"
+          }
+          capture 01-home -seed-demo
+          capture 02-settings -seed-demo -open-settings
+          capture 03-chat -seed-demo -open-chat
+          capture 04-new-chat -seed-demo -open-new-chat
+          capture 05-providers -seed-demo -open-settings -open-providers
+          capture 06-provider-editor -seed-demo -open-settings -open-providers -open-provider-editor
+          capture 09-html-preview -seed-demo -open-chat -open-html-preview
+          capture 10-voice-settings -seed-demo -open-settings -open-voice-settings
+          capture 11-context-info -seed-demo -open-chat -open-context-info
+          capture 12-voice-packs -seed-demo -open-settings -open-voice-packs
+          capture 13-voice-reveal -seed-demo -open-chat -open-voice-chat -demo-voice-reveal
+          capture 14-nav-guide -seed-demo -show-nav-guide
+          capture 15-subagents -seed-demo -open-settings -open-subagents
+          capture 07-home-dark -seed-demo -dark-mode
+          capture 08-chat-dark -seed-demo -open-chat -dark-mode
+          capture 18-voice-input -seed-demo -open-chat -demo-voice-input
+          capture 16-subagent-run -seed-demo -demo-subagent
+          capture 17-live-html --wait 7 -seed-demo -demo-live-html
+          capture 19-image-output -seed-demo -demo-image-output
+          ls -la build/sim/screens
+          if [ -f build/sim/mock.pid ]; then kill "$(cat build/sim/mock.pid)" 2>/dev/null || true; fi
+
+      - name: Upload simulator screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClarityChat-simulator-screens
+          path: |
+            build/sim/screens
+            build/sim/mock_requests.jsonl
+            build/sim/mock.log
+          if-no-files-found: warn
