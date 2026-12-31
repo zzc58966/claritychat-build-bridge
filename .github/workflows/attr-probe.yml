@@ -1,0 +1,30 @@
+name: attr-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Bundle ID"
+        required: true
+        default: "com.zzc58966.claritychat"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 50
+    env:
+      BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.zzc58966.claritychat' }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: zzc58966/ClarityChat-IPA
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - name: Echo
+        run: echo attr-probe-ok
