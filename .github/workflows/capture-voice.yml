@@ -1,0 +1,67 @@
+name: Capture voice screen
+
+on:
+  workflow_dispatch:
+
+jobs:
+  capture:
+    name: Capture updated voice screen
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: zzc58966/ClarityChat-IPA
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Show Xcode
+        run: |
+          xcodebuild -version
+          xcrun simctl list devices available | head -20
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build simulator app
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          SIM_UDID=$(python3 scripts/select_simulator.py)
+          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
+          xcodebuild \
+            -project ClarityChat.xcodeproj \
+            -scheme ClarityChat \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath build/sim \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Capture voice screen
+        run: |
+          set -euo pipefail
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          APP="build/sim/Build/Products/Debug-iphonesimulator/ClarityChat.app"
+          test -d "$APP"
+          xcrun simctl install "$SIM_UDID" "$APP"
+          mkdir -p build/voice
+          xcrun simctl terminate "$SIM_UDID" com.zzc58966.claritychat >/dev/null 2>&1 || true
+          xcrun simctl launch "$SIM_UDID" com.zzc58966.claritychat -seed-demo -open-chat -open-voice-chat -demo-voice-reveal >/dev/null
+          sleep 14
+          xcrun simctl io "$SIM_UDID" screenshot build/voice/13-voice-reveal.png >/dev/null
+          sleep 5
+          xcrun simctl io "$SIM_UDID" screenshot build/voice/13-voice-reveal-b.png >/dev/null
+          ls -la build/voice
+
+      - name: Upload capture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClarityChat-voice-capture
+          path: build/voice
+          if-no-files-found: warn
